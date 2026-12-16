@@ -5,13 +5,14 @@ Tahap 3 — alat anotasi baseline tersedia; belum mulai pengumpulan data terukur
 
 ## Checkpoint Git saat ini
 - Repo kerja: `D:\coding\skripsi\wifi-sensing-kit`; branch aktif `single-node`.
-- Remote `origin` saat ini menunjuk ke upstream publik `andrisgauracs/wifi-sensing-kit`; JANGAN push ke remote itu. Belum ada remote pribadi atau commit checkpoint.
-- Akun GitHub terhubung: `patpaw111`. Pengguna meminta push progres; tujuan yang disiapkan adalah repo privat `patpaw111/wifi-sensing-skripsi` agar detail jaringan di log tidak publik. Autentikasi GitHub masih perlu diselesaikan pengguna di browser.
-- CLI `gh` tidak tersedia; plugin GitHub bisa membaca akun/repo tetapi tidak membuat repo atau mendorong commit. Pembuatan repo akan memakai UI GitHub, push lokal memakai Git ke remote pribadi saja.
+- Remote `origin` menunjuk ke upstream publik `andrisgauracs/wifi-sensing-kit`; jangan push ke sana. Remote `personal` menunjuk ke repo privat `patpaw111/wifi-sensing-skripsi`.
+- Commit checkpoint awal `2aab312641bdebe74a8ee147d5f3a7731ad2223c` telah berhasil dipush sebagai branch `single-node` ke repo pribadi. Jangan mengganti default branch atau remote upstream.
+- Repo GitHub privat dipakai agar rincian jaringan di dokumentasi tidak menjadi publik. Data CSI mentah, `config.yaml`, dan password Wi-Fi tetap tidak dikirim ke Git.
+- CLI `gh` tidak tersedia. Push dilakukan dengan Git ke remote pribadi; plugin GitHub tetap digunakan untuk inspeksi repo.
 - `PROGRESS.md` kini disimpan di root repo agar ikut commit. File `D:\coding\skripsi\PROGRESS.md` di luar repo hanya menunjuk ke file kanonis ini.
 
 ## Langkah selesai
-- Repo clone lokal: D:\coding\skripsi\wifi-sensing-kit, branch main, remote upstream; tidak ada fork/push.
+- Repo kerja lokal: `D:\coding\skripsi\wifi-sensing-kit`, branch `single-node`; upstream publik disimpan sebagai `origin`, repo pribadi sebagai `personal`.
 - PRD dan ADR awal ada di docs/planning/. PRD membatasi lingkup penelitian; ADR 0001 single-node dan ADR 0002 build Docker diterima pengguna.
 - Tahap 0 membaca dokumen inti, patch firmware, kode server/evaluator, serta isu GitHub; plugin melaporkan 0 isu terbuka.
 - Pengguna memberikan tabel router: komputer faqih = 192.168.18.42; board ESP32 bernama espressif = 192.168.18.65.
