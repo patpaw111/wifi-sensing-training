@@ -14,12 +14,10 @@ host:
 # after the boards have been flashed once, or copy it from your router's admin page.
 router_bssid: "aa:bb:cc:dd:ee:ff"
 
-# One entry per board. `python firmware/discover.py` lists the MACs of the boards plugged in.
-# Colours are shown on the board's LED and in the dashboards.
+# This single-node study uses one receiver board. `python firmware/discover.py` prints its MAC.
+# Its colour is shown on the board's LED and in the dashboard.
 boards:
   - { id: 1, mac: "11:22:33:44:55:01", colour: red }
-  - { id: 2, mac: "11:22:33:44:55:02", colour: green }
-  - { id: 3, mac: "11:22:33:44:55:03", colour: blue }
 
 firmware:
   idf_path: "~/esp/esp-idf"           # ESP-IDF v5.4 or v5.5

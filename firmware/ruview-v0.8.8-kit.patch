@@ -70,7 +70,24 @@ index 6991efe..5f41bf2 100644
  
  #include "csi_collector.h"
  #include "stream_sender.h"
-@@ -262,11 +263,29 @@ void app_main(void)
+@@ -80,7 +81,16 @@ static void event_handler(void *arg, esp_event_base_t event_base,
+     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
+         ESP_LOGI(TAG, "Got IP: " IPSTR, IP2STR(&event->ip_info.ip));
++        wifi_ap_record_t ap_info = {0};
++        if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
++            ESP_LOGI(TAG, "router_bssid: %02x:%02x:%02x:%02x:%02x:%02x channel=%u",
++                     ap_info.bssid[0], ap_info.bssid[1], ap_info.bssid[2],
++                     ap_info.bssid[3], ap_info.bssid[4], ap_info.bssid[5],
++                     (unsigned)ap_info.primary);
++        } else {
++            ESP_LOGW(TAG, "router_bssid unavailable after got IP");
++        }
+         s_retry_num = 0;
+         xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
+     }
+ }
+@@ -262,11 +271,29 @@ void app_main(void)
          }
      }
  #else

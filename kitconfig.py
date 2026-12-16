@@ -13,6 +13,8 @@ def load(path=None):
     if not os.path.exists(path):
         sys.exit(f"{path} not found — copy config.example.yaml to config.yaml and fill it in")
     c = yaml.safe_load(open(path))
+    if len(c.get("boards", [])) != 1:
+        sys.exit("single-node mode requires exactly one board in config.yaml")
     c["router_bssid"] = str(c.get("router_bssid", "")).lower()
     for b in c.get("boards", []):
         b["mac"] = str(b["mac"]).lower()

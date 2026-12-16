@@ -8,7 +8,7 @@ The boards (RuView esp32-csi-node v0.8.8 + this kit's patch) send UDP to this co
 Each sender -> receiver pair is a "link" ("R>1" = router to board 1, "2>3" = board 2 to board 3).
 Everything you record (room calibration, movement training/test) is saved under data/.
 """
-import json, os, socket, struct, sys, threading, time
+import csv, json, os, socket, struct, sys, threading, time
 from urllib.parse import urlparse
 from collections import deque
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
@@ -21,6 +21,7 @@ CFG = kitconfig.load()
 UDP_PORT, HTTP_PORT = int(CFG["host"]["udp_port"]), int(CFG["host"]["http_port"])
 WEB = os.path.join(HERE, "web")
 DATA = os.path.join(HERE, "..", "data"); os.makedirs(DATA, exist_ok=True)
+SESSIONS = os.path.join(DATA, "sessions")
 LAYOUT = os.path.join(DATA, "layout.json")        # where router + boards sit on the room map
 CALIB = os.path.join(DATA, "calib.npz")           # room-map calibration windows
 N_RAW = 64           # first 64 entries = the legacy LTF block, present in every packet type
@@ -38,6 +39,91 @@ USE_SIZES = {404}
 # drops everything else): the router and the three boards. Links are named "<tx>><rx>", e.g. "R>1", "2>3".
 TX_FLAG = 0x80
 SENDERS = kitconfig.senders(CFG)   # MAC -> "R" (router) / "1", "2", … (boards), from config.yaml
+logger = None
+
+
+class SessionLogger:
+    """Append accepted router-to-board CSI frames to one local, gitignored session."""
+    FIELDS = ("timestamp_utc", "monotonic_s", "node_id", "rssi", "n_subcarriers",
+              "amplitudes", "packet_rate_pps", "label", "session_id", "trial_id",
+              "split", "position")
+
+    def __init__(s):
+        start = time.time()
+        s.session_id = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(start)) + f"-{os.getpid()}"
+        s.started = time.monotonic()
+        folder = os.path.join(SESSIONS, s.session_id)
+        os.makedirs(folder, exist_ok=False)
+        s.csv_file = open(os.path.join(folder, "csi.csv"), "w", newline="", encoding="utf-8")
+        s.writer = csv.DictWriter(s.csv_file, fieldnames=s.FIELDS)
+        s.writer.writeheader()
+        meta = {
+            "session_id": s.session_id,
+            "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(start)),
+            "room_dimensions_m_user_reported": [3, 4],
+            "router_placement": "outside room, behind wall (user reported)",
+            "board_placement": "inside room (user reported)",
+            "router_board_distance_m": None,
+            "wifi_channel": 5,
+            "people_count": None,
+            "firmware_version": "RuView v0.8.8",
+            "label_source": "manual baseline trial controls; blank outside active trials",
+        }
+        with open(os.path.join(folder, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+        s.lock = threading.Lock()
+        s.csv_path = os.path.join(folder, "csi.csv")
+        s.trials_path = os.path.join(folder, "trials.csv")
+        s.trials = open(s.trials_path, "w", newline="", encoding="utf-8")
+        s.trial_writer = csv.DictWriter(s.trials, fieldnames=("trial_id", "label", "split", "position",
+            "started_utc", "ended_utc", "duration_s", "valid", "reason"))
+        s.trial_writer.writeheader()
+        s.active_trial = None
+
+    def start_trial(s, trial_id, label, split, position):
+        allowed_labels = {"empty", "sit_still", "stand_still", "walk", "fall"}
+        if label not in allowed_labels or split not in {"train", "test"} or position not in {"near_board", "middle", "far_side"}:
+            return "label, split, or position is not allowed"
+        if not trial_id or len(trial_id) > 64 or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for c in trial_id):
+            return "trial_id must use 1-64 letters, numbers, _ or -"
+        with s.lock:
+            if s.active_trial:
+                return "a trial is already active"
+            s.active_trial = {"trial_id": trial_id, "label": label, "split": split, "position": position,
+                "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "started_mono": time.monotonic(),
+                "valid": True, "reason": ""}
+        return None
+
+    def finish_trial(s, invalid_reason=None):
+        with s.lock:
+            if not s.active_trial:
+                return "no active trial"
+            tr = s.active_trial
+            valid = tr["valid"] and invalid_reason is None
+            reason = invalid_reason or tr["reason"]
+            s.trial_writer.writerow({"trial_id": tr["trial_id"], "label": tr["label"], "split": tr["split"],
+                "position": tr["position"], "started_utc": tr["started_utc"],
+                "ended_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "duration_s": f"{time.monotonic() - tr['started_mono']:.3f}", "valid": str(valid).lower(), "reason": reason})
+            s.trials.flush()
+            s.active_trial = None
+        return None
+
+    def write(s, nid, rssi, amp, arrivals, now):
+        rate = sum(1 for t in arrivals if now - t < 2.0) / 2.0
+        with s.lock:
+            s.writer.writerow({
+                "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                "monotonic_s": f"{time.monotonic() - s.started:.6f}",
+                "node_id": nid, "rssi": rssi, "n_subcarriers": len(amp),
+                "amplitudes": json.dumps(amp.tolist(), separators=(",", ":")),
+                "packet_rate_pps": f"{rate:.3f}", "label": s.active_trial["label"] if s.active_trial else "",
+                "session_id": s.session_id,
+                "trial_id": s.active_trial["trial_id"] if s.active_trial else "",
+                "split": s.active_trial["split"] if s.active_trial else "",
+                "position": s.active_trial["position"] if s.active_trial else "",
+            })
+            s.csv_file.flush()
 
 
 class Link:
@@ -114,6 +200,8 @@ def parse(d, ip):
             n.ip, n.rssi, n.noise, n.freq, n.n_sc_raw = ip, rssi, noise, freq, len(iq) // 2
             n.received += 1
             n.amp.append(amp); n.t.append(now); n.arrivals.append(now)
+            if logger is not None:
+                logger.write(nid, rssi, amp, n.arrivals, now)
     elif magic == VITALS_MAGIC and len(d) >= 32:
         nid, flags, br = struct.unpack_from("<BBH", d, 4)
         motion, presence = struct.unpack_from("<ff", d, 16)
@@ -448,6 +536,16 @@ class Movement:
             s.rec = None   # clearing mid-recording used to leave rec on with no links -> crashed the loop
             s.save(); s.train()
 
+    def discard_round(s, session, rnd):
+        """Remove only one manually recorded trial after its audit ledger marks it invalid."""
+        with s.lock:
+            keep = [i for i, (se, rr) in enumerate(zip(s.sess, s.r)) if not (se == session and int(rr) == int(rnd))]
+            removed = len(s.X) - len(keep)
+            s.X = [s.X[i] for i in keep]; s.y = [s.y[i] for i in keep]
+            s.sess = [s.sess[i] for i in keep]; s.r = [s.r[i] for i in keep]
+            s.save(); s.train()
+        return removed
+
     def train(s):
         X = np.array(s.X); y = np.array(s.y); sess = np.array(s.sess); r = np.array(s.r)
         tr = sess == "train"
@@ -547,6 +645,14 @@ class H(SimpleHTTPRequestHandler):
         pass
 
     def do_GET(s):
+        if s.path.startswith("/api/trial/status"):
+            if logger is None:
+                return s.send_json({"logger_running": False, "active": None})
+            with logger.lock:
+                active = dict(logger.active_trial) if logger.active_trial else None
+                if active:
+                    active.pop("started_mono", None)
+            return s.send_json({"logger_running": True, "active": active})
         if s.path.startswith("/stream"):
             s.send_response(200)
             s.send_header("Content-Type", "text/event-stream"); s.send_header("Cache-Control", "no-cache")
@@ -589,6 +695,20 @@ class H(SimpleHTTPRequestHandler):
     def do_POST(s):
         body = json.loads(s.rfile.read(int(s.headers.get("Content-Length", 0))) or b"{}")
         path = urlparse(s.path).path
+        if path == "/api/trial/start":
+            if logger is None:
+                return s.send_json({"ok": False, "error": "CSI logger is not running"}, 503)
+            err = logger.start_trial(str(body.get("trial_id", "")), str(body.get("label", "")),
+                                    str(body.get("split", "")), str(body.get("position", "")))
+            return s.send_json({"ok": not err, "error": err}, 400 if err else 200)
+        if path in {"/api/trial/finish", "/api/trial/invalid"}:
+            if logger is None:
+                return s.send_json({"ok": False, "error": "CSI logger is not running"}, 503)
+            reason = str(body.get("reason", "")) if path.endswith("invalid") else None
+            if path.endswith("invalid") and not reason:
+                return s.send_json({"ok": False, "error": "invalid reason is required"}, 400)
+            err = logger.finish_trial(reason)
+            return s.send_json({"ok": not err, "error": err}, 400 if err else 200)
         if path == "/api/layout":
             json.dump(body, open(LAYOUT, "w"), indent=1); return s.send_json({"ok": True})
         if path == "/api/pose":
@@ -598,6 +718,9 @@ class H(SimpleHTTPRequestHandler):
             return s.send_json({"ok": not err, "error": err}, 400 if err else 200)
         if path == "/api/move/clear":
             movement.clear(body.get("session")); return s.send_json({"ok": True})
+        if path == "/api/move/discard":
+            removed = movement.discard_round(str(body.get("session", "")), int(body.get("round", -1)))
+            return s.send_json({"ok": True, "removed": removed})
         if path == "/api/calib/record":
             err = calib.start(str(body["label"]), float(body.get("seconds", 15)), body.get("spot"), body.get("round", 0))
             return s.send_json({"ok": not err, "error": err}, 400 if err else 200)
@@ -607,10 +730,12 @@ class H(SimpleHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    logger = SessionLogger()
     threading.Thread(target=udp_loop, daemon=True).start()
     calib = Calib()
     movement = Movement()
     threading.Thread(target=calib_loop, daemon=True).start()
     srv = ThreadingHTTPServer(("127.0.0.1", HTTP_PORT), H)
+    print(f"logging CSI session {logger.session_id} to {logger.csv_path}", flush=True)
     print(f"listening for boards on UDP {UDP_PORT} (this computer: {CFG['host']['ip']}) · open http://127.0.0.1:{HTTP_PORT}", flush=True)
     srv.serve_forever()

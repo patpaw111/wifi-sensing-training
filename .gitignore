@@ -1,5 +1,6 @@
 # your network details and recordings
 config.yaml
+pw_wifi.txt
 data/
 # downloaded / generated
 firmware/.build/

@@ -18,6 +18,7 @@ REPO = os.path.join(WORK, "RuView")
 PROJ = os.path.join(REPO, "firmware", "esp32-csi-node")
 TAG = "v0.8.8-esp32"
 PATCH = os.path.join(HERE, "ruview-v0.8.8-kit.patch")
+PROVISION_PATCH = os.path.join(HERE, "provision-password-file.patch")
 
 
 def run(cmd, **kw):
@@ -32,9 +33,14 @@ def fetch():
              "https://github.com/ruvnet/RuView.git", REPO])
         run(["git", "sparse-checkout", "set", "firmware/esp32-csi-node"], cwd=REPO)
     # apply the patch once (skip if it's already in)
-    applied = subprocess.run(["git", "apply", "--reverse", "--check", PATCH], cwd=REPO, capture_output=True).returncode == 0
+    applied = subprocess.run(["git", "apply", "--reverse", "--check", "--ignore-space-change", PATCH],
+                             cwd=REPO, capture_output=True).returncode == 0
     if not applied:
-        run(["git", "apply", PATCH], cwd=REPO)
+        run(["git", "apply", "--ignore-space-change", PATCH], cwd=REPO)
+    provision_applied = subprocess.run(["git", "apply", "--reverse", "--check", "--ignore-space-change", PROVISION_PATCH],
+                                       cwd=REPO, capture_output=True).returncode == 0
+    if not provision_applied:
+        run(["git", "apply", "--ignore-space-change", PROVISION_PATCH], cwd=REPO)
 
 
 def kit_header(c):

@@ -83,7 +83,7 @@ button { font:inherit; color:inherit; cursor:pointer; }
 #summary .r .v { font-family:"JetBrains Mono"; color:var(--ink-2); }
 #warn { position:fixed; left:50%; top:12px; transform:translateX(-50%); z-index:9; display:none; padding:12px 22px; border-radius:12px; background:#3a1218; border:1px solid #ff6b6b; color:#ffd5d5; font-size:16px; }
 #warn.on { display:block; }
-#check { position:absolute; left:1030px; top:200px; width:770px; height:645px; display:none; padding:30px 36px; background:rgba(14,18,32,.97); border:1px solid var(--test); border-radius:20px; }
+#check { position:absolute; left:1030px; top:200px; width:770px; height:auto; max-height:645px; overflow-y:auto; display:none; padding:30px 36px 22px; background:rgba(14,18,32,.97); border:1px solid var(--test); border-radius:20px; }
 #check.on { display:block; }
 #check h3 { font-size:28px; font-weight:700; }
 #check p { font-size:18px; color:var(--ink-2); margin:8px 0 18px; }
@@ -92,6 +92,13 @@ button { font:inherit; color:inherit; cursor:pointer; }
 #check .f { height:100%; border-radius:5px; }
 #check .v { font-family:"JetBrains Mono"; font-size:17px; color:var(--ink-2); }
 #check button { padding:7px 12px; border-radius:9px; background:#151a2c; border:1px solid var(--test); color:var(--test); font-size:16px; }
+#check .fall-row { display:grid; grid-template-columns:160px minmax(70px,1fr) 58px 78px 112px 86px; gap:8px; align-items:center; margin:8px 0 3px; font-size:18px; }
+#check .fall-row .t { height:16px; border-radius:5px; background:rgba(255,255,255,.05); overflow:hidden; }
+#check .fall-row .f { height:100%; border-radius:5px; background:var(--test); }
+#check .fall-row select { width:100%; padding:6px 4px; border:1px solid var(--line); border-radius:7px; background:#151a2c; color:var(--ink); font-size:14px; }
+#check .fall-row button { padding:7px 8px; font-size:14px; }
+#check .fall-help { margin:2px 0 3px 160px; color:var(--ink-2); font-size:13px; }
+#check .fall-status { min-height:17px; margin-left:160px; color:var(--ink-3); font-size:13px; }
 #check .close { position:absolute; right:22px; top:20px; border-color:var(--line); color:var(--ink-2); }
 #nav { position:fixed; left:14px; bottom:10px; font-size:13px; color:var(--ink-3); }
 #nav a { color:var(--ink-2); }
@@ -131,7 +138,7 @@ button { font:inherit; color:inherit; cursor:pointer; }
   </div>
 </div></div>
 <div id="warn"></div>
-<div id="nav"><a href="/">signals</a> · <a href="/room.html">room map</a> · movement · Esc stops a recording</div>
+<div id="nav"><a href="/">signals</a> · movement · Esc stops a recording</div>
 <script type="module">
 import { PoseLandmarker, FilesetResolver } from "./vendor/mediapipe/vision_bundle.mjs";
 const $ = s => document.querySelector(s);
@@ -149,8 +156,12 @@ const MOVES = [
   { label: "sitting",  name: "Sitting",   secs: 20, lead: 6, go: "Sit down",                      hint: "On a chair or the couch, still in view" },
   { label: "waving",   name: "Waving",    secs: 15, lead: 5, go: "Wave your arms",                hint: "Standing, hands above your shoulders" },
 ];
-const NAME = Object.fromEntries(MOVES.map(m => [m.label, m.name]));
-$("#bars").innerHTML = MOVES.map(m => `<div class="row" data-l="${m.label}"><div class="n">${m.name}</div><div class="t"><div class="f"></div></div><div class="v">–</div></div>`).join("");
+const FALL_MOVE = { label: "fall", name: "Fall detection · manual", secs: 15, lead: 5, manual: true,
+  go: "Manual fall label capture · proceed only with explicit approval, a thick mat, and a companion",
+  hint: "The camera does not determine this label; this button records the chosen fall class." };
+const DISPLAY_MOVES = [...MOVES, FALL_MOVE];
+const NAME = Object.fromEntries(DISPLAY_MOVES.map(m => [m.label, m.name]));
+$("#bars").innerHTML = DISPLAY_MOVES.map(m => `<div class="row" data-l="${m.label}"><div class="n">${m.name}</div><div class="t"><div class="f"></div></div><div class="v">–</div></div>`).join("");
 
 /* ---------- layout ---------- */
 let scale = 1;
@@ -159,7 +170,7 @@ addEventListener("resize", fit); fit();
 
 /* ---------- camera + MediaPipe pose (runs locally; only the movement label leaves this page) ---------- */
 const video = $("#video"), skel = $("#skel");
-let landmarker = null, lastSent = 0, camLabel = "–";
+let landmarker = null, lastSent = 0, camLabel = "–", manualLabel = null;
 const hist = [];   // recent samples (8/s): { t, present, present2, hip, torso, knee2, thigh, shW, hipPx, wristsUp }
 const P = { NOSE: 0, LEYE: 2, REYE: 5, LS: 11, RS: 12, LW: 15, RW: 16, LH: 23, RH: 24, LK: 25, RK: 26, LA: 27, RA: 28 };
 const BONES = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28]];
@@ -241,7 +252,7 @@ function onFrame(lm, now) {
     camLabel = classify(now);
     $("#cam-l").textContent = camLabel === "unsure" ? "not sure" : NAME[camLabel] || camLabel;
   }
-  if (now - lastSent > 100) { lastSent = now; fetch("/api/pose", { method: "POST", body: JSON.stringify({ label: camLabel, tab: TAB }) }).catch(() => {}); }
+  if (now - lastSent > 100) { lastSent = now; fetch("/api/pose", { method: "POST", body: JSON.stringify({ label: manualLabel || camLabel, tab: TAB }) }).catch(() => {}); }
 }
 
 function drawSkeleton(lm) {
@@ -287,38 +298,46 @@ function show(session, n, title, cam) {
   else { $("#overlay").classList.add("on"); $("#ov-n").textContent = n; $("#ov-t").textContent = title; $("#ov-c").innerHTML = cam; }
 }
 async function segment(m, session, rnd, rounds) {
-  $("#ov-h").textContent = m.hint;
-  const tag = `${session === "train" ? "Training" : "Test"} · round ${rnd}/${rounds}`;
-  for (let i = m.lead; i > 0 && !abort; i--) { show(session, i, m.go, `${tag}<br>next: ${m.name}`); await sleep(1000); }
-  if (abort) return false;
-  const r = await fetch("/api/move/rec", { method: "POST", body: JSON.stringify({ on: true, session, round: rnd }) }).then(r => r.json());
-  if (!r.ok) { show(session, "!", r.error, ""); await sleep(3500); return false; }
-  let hit = 0, n = 0;
-  for (let i = m.secs; i > 0 && !abort; i--) {
-    const seen = camLabel === "unsure" ? "not sure" : NAME[camLabel] || camLabel;
-    const saved = recInfo ? recInfo.n : 0, waited = m.secs - i;
-    const savedTxt = waited >= 4 && saved === 0 ? `<span style="color:#ff6b6b">nothing saved yet — camera unsure or WiFi links down</span>` : `saved: ${saved} windows`;
-    show(session, i, session === "test" ? m.go : `Recording · ${m.name}`,
-      (camLabel === m.label ? `camera sees: ${seen} ✓` : `<span style="color:#ffb547">camera sees: ${seen}</span>`) + `<br>${savedTxt}`);
-    // the camera is the judge; skip the first 3 s while the WiFi answer (averaged over 3 s) catches up
-    if (session === "test" && m.secs - i >= 3 && camLabel !== "unsure") { n++; hit += wifiBest === camLabel; }
-    await sleep(1000);
-  }
-  await fetch("/api/move/rec", { method: "POST", body: JSON.stringify({ on: false }) });
-  if (session === "test" && n) {
-    tally[m.label] = [hit, n];
-    const v = $("#verdict"), pc = Math.round(100 * hit / n);
-    v.innerHTML = `${m.name}: WiFi got it <span style="color:${pc >= 50 ? "#38e1ff" : "#ffb547"}">${pc}%</span> of the time`;
-    v.classList.add("on"); setTimeout(() => v.classList.remove("on"), 4000);
-  }
-  return !abort;
+  manualLabel = m.manual ? m.label : null;
+  try {
+    $("#ov-h").textContent = m.hint;
+    const tag = `${session === "train" ? "Training" : "Test"} · round ${rnd}/${rounds}`;
+    for (let i = m.lead; i > 0 && !abort; i--) { show(session, i, m.go, `${tag}<br>next: ${m.name}`); await sleep(1000); }
+    if (abort) return false;
+    if (m.beforeStart) {
+      try { await m.beforeStart(); }
+      catch (e) { show(session, "!", e.message, ""); await sleep(2500); return false; }
+    }
+    const r = await fetch("/api/move/rec", { method: "POST", body: JSON.stringify({ on: true, session, round: rnd }) }).then(r => r.json());
+    if (!r.ok) { show(session, "!", r.error, ""); await sleep(3500); return false; }
+    let hit = 0, n = 0;
+    for (let i = m.secs; i > 0 && !abort; i--) {
+      const judged = m.manual ? m.label : camLabel;
+      const seen = judged === "unsure" ? "not sure" : NAME[judged] || judged;
+      const saved = recInfo ? recInfo.n : 0, waited = m.secs - i;
+      const savedTxt = waited >= 4 && saved === 0 ? `<span style="color:#ff6b6b">nothing saved yet — camera unsure or WiFi links down</span>` : `saved: ${saved} windows`;
+      show(session, i, session === "test" ? m.go : `Recording · ${m.name}`,
+        (m.manual ? `manual label: ${seen} ✓` : judged === m.label ? `camera sees: ${seen} ✓` : `<span style="color:#ffb547">camera sees: ${seen}</span>`) + `<br>${savedTxt}`);
+      if (session === "test" && m.secs - i >= 3 && judged !== "unsure") { n++; hit += wifiBest === judged; }
+      await sleep(1000);
+    }
+    await fetch("/api/move/rec", { method: "POST", body: JSON.stringify({ on: false }) });
+    if (session === "test" && n) {
+      tally[m.label] = [hit, n];
+      const v = $("#verdict"), pc = Math.round(100 * hit / n);
+      v.innerHTML = `${m.name}: WiFi got it <span style="color:${pc >= 50 ? "#38e1ff" : "#ffb547"}">${pc}%</span> of the time`;
+      v.classList.add("on"); setTimeout(() => v.classList.remove("on"), 4000);
+    }
+    return !abort;
+  } finally { manualLabel = null; }
 }
 function summary() {
-  const rows = MOVES.filter(m => tally[m.label]);
+  const rows = DISPLAY_MOVES.filter(m => tally[m.label]);
   if (!rows.length) return;
   const H = rows.reduce((a, m) => a + tally[m.label][0], 0), N = rows.reduce((a, m) => a + tally[m.label][1], 0);
-  $("#summary").innerHTML = `<h3>Test run · WiFi only, judged by the camera</h3><div class="big">${Math.round(100 * H / N)}%</div>
-    <div class="sub">of ${N} seconds · guessing would get ${Math.round(100 / MOVES.length)}%</div>` +
+  const judge = tally.fall ? "Camera labels for movements · manual label for fall" : "judged by the camera";
+  $("#summary").innerHTML = `<h3>Test run · WiFi only, ${judge}</h3><div class="big">${Math.round(100 * H / N)}%</div>
+    <div class="sub">of ${N} seconds · chance baseline ${Math.round(100 / Math.max(1, rows.length))}% for ${rows.length} tested classes</div>` +
     rows.map(m => { const [h, n] = tally[m.label], pc = Math.round(100 * h / n); return `<div class="r"><div>${m.name}</div><div class="t"><div class="f" style="width:${pc}%"></div></div><div class="v">${pc}%</div></div>`; }).join("");
   $("#summary").classList.add("on");
 }
@@ -326,14 +345,22 @@ $("#summary").onclick = () => $("#summary").classList.remove("on");
 // Training check: windows saved per movement (2 windows per second recorded). "Enough" = at least
 // the equivalent of 2 full rounds of that movement. Short movements get a one-movement top-up.
 let lastCounts = {};
+let fallSessionChoice = "train", fallPositionChoice = "near_board", fallStatusText = "", fallSafetyApprovedFor = null;
 function trainingCheck() {
   const c = lastCounts.train || {};
   const rows = MOVES.map(m => { const n = c[m.label] || 0, need = Math.round(2 * m.secs * 2 * 0.8); return { m, n, need, ok: n >= need }; });
+  const fallCount = ((lastCounts[fallSessionChoice] || {}).fall || 0), fallNeed = 240;
   $("#check").innerHTML = `<button class="close" id="ck-x">close</button><h3>Training check</h3>
     <p>${rows.every(r => r.ok) ? "Every movement has enough examples. You're done training — record the test when ready." : "Top up only what's short — each button records just that one movement."}</p>` +
     rows.map(r => `<div class="r"><div>${r.m.name}</div><div class="t"><div class="f" style="width:${Math.min(100, 100 * r.n / r.need)}%;background:${r.ok ? "#38e1ff" : "#ffb547"}"></div></div>
-      <div class="v">${r.n} / ${r.need}</div><div>${r.ok ? "<span class='v'>enough ✓</span>" : `<button data-l="${r.m.label}">Record more</button>`}</div></div>`).join("");
+      <div class="v">${r.n} / ${r.need}</div><div>${r.ok ? "<span class='v'>enough ✓</span>" : `<button data-l="${r.m.label}">Record more</button>`}</div></div>`).join("") +
+    `<div class="r fall-row"><div>Fall (manual)</div><div class="t"><div class="f" style="width:${Math.min(100, 100 * fallCount / fallNeed)}%"></div></div><div class="v">${fallCount}/${fallNeed}</div>
+        <select id="fall-session" aria-label="Fall data split"><option value="train" ${fallSessionChoice === "train" ? "selected" : ""}>train</option><option value="test" ${fallSessionChoice === "test" ? "selected" : ""}>test</option></select>
+        <select id="fall-position" aria-label="Fall trial position"><option value="near_board" ${fallPositionChoice === "near_board" ? "selected" : ""}>near board</option><option value="middle" ${fallPositionChoice === "middle" ? "selected" : ""}>middle</option><option value="far_side" ${fallPositionChoice === "far_side" ? "selected" : ""}>far side</option></select>
+        <button id="fall-record">Record more</button></div>` +
+    `<div class="fall-help">Manual · 15 s · ≥24 windows · 10 trials/split · mat + companion</div><div id="fall-status" class="fall-status"></div>`;
   $("#check").classList.add("on");
+  $("#fall-status").textContent = fallStatusText || "Saved to model and CSI log.";
   $("#ck-x").onclick = () => $("#check").classList.remove("on");
   $("#check").querySelectorAll("button[data-l]").forEach(b => b.onclick = async () => {
     if (busy) return; $("#check").classList.remove("on"); busy = true; abort = false;
@@ -342,6 +369,54 @@ function trainingCheck() {
     await fetch("/api/move/rec", { method: "POST", body: JSON.stringify({ on: false }) });
     $("#overlay").classList.remove("on"); busy = false; setTimeout(trainingCheck, 1200);
   });
+  $("#fall-session").onchange = e => { fallSessionChoice = e.target.value; trainingCheck(); };
+  $("#fall-position").onchange = e => { fallPositionChoice = e.target.value; trainingCheck(); };
+  $("#fall-record").onclick = () => recordFallTrial(fallSessionChoice);
+}
+async function postJSON(path, data) {
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
+  const j = await r.json(); if (!r.ok || j.ok === false) throw new Error(j.error || `HTTP ${r.status}`); return j;
+}
+async function recordFallTrial(session) {
+  if (busy) return;
+  if (fallSafetyApprovedFor !== session) {
+    const approved = confirm("Do you explicitly approve fall data collection? Continue only if a thick mat is in place and a companion is present. Press OK only when all conditions are true.");
+    if (!approved) return;
+    fallSafetyApprovedFor = session;
+  }
+  const position = fallPositionChoice;
+  const trialId = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z/, "Z") + `_${session}_fall`;
+  const rnd = 1000000000 + Math.floor(Math.random() * 1000000000);
+  let loggerStarted = false, segmentOk = false;
+  fallStatusText = `Preparing ${session} trial…`;
+  busy = true; abort = false; $("#check").classList.remove("on");
+  FALL_MOVE.beforeStart = async () => {
+    await postJSON("/api/trial/start", { trial_id: trialId, label: "fall", split: session, position });
+    loggerStarted = true;
+  };
+  try {
+    segmentOk = await segment(FALL_MOVE, session, rnd, 1) && (recInfo?.n || 0) >= 24;
+    if (loggerStarted) {
+      if (segmentOk) await postJSON("/api/trial/finish", {});
+      else {
+        await postJSON("/api/trial/invalid", { reason: `trial dibatalkan atau jendela tidak cukup (${recInfo?.n || 0}/24)` });
+        await postJSON("/api/move/discard", { session, round: rnd });
+      }
+    }
+    fallStatusText = segmentOk ? `Trial selesai (${recInfo?.n || 0} windows).` : loggerStarted ? `Trial invalid; jendela model dibuang.` : "Trial tidak dimulai atau logger menolak label.";
+    if (segmentOk && session === "test") summary();
+  } catch (e) {
+    await fetch("/api/move/rec", { method: "POST", body: JSON.stringify({ on: false }) }).catch(() => {});
+    if (loggerStarted) {
+      await postJSON("/api/trial/invalid", { reason: `trial tidak lengkap: ${e.message}` }).catch(() => {});
+      await postJSON("/api/move/discard", { session, round: rnd }).catch(() => {});
+    }
+    fallStatusText = `Fall trial gagal: ${e.message}`;
+  } finally {
+    FALL_MOVE.beforeStart = null; manualLabel = null; busy = false;
+    $("#overlay").classList.remove("on"); $("#banner").classList.remove("on");
+    setTimeout(trainingCheck, 1200);
+  }
 }
 $("#checkbtn").onclick = trainingCheck;
 async function run(session, rounds) {
@@ -368,7 +443,7 @@ es.onmessage = ev => {
   // a second page only counts if it keeps sending for > 4 s (a refresh leaves the old page "alive" ~2 s)
   if (d.cam.tabs > 1) { multiSince = multiSince || Date.now(); } else multiSince = 0;
   const warn = multiSince && Date.now() - multiSince > 4000 ? "Another movement page is open and sending camera labels — close the other tab, or recordings won't be saved."
-    : (busy && Object.values(d.links || {}).filter(l => l.pps >= 3).length < 3 ? "Fewer than 3 WiFi links are streaming — check that the boards are powered." : "");
+    : (busy && Object.values(d.links || {}).filter(l => l.pps >= 3).length < 1 ? "No WiFi link is streaming at 3+ packets/s — check the board and router connection." : "");
   $("#warn").textContent = warn; $("#warn").classList.toggle("on", !!warn);
   const nLabels = Object.keys((m.counts && m.counts.train) || {}).length;
   const t = m.test;

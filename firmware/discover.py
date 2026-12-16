@@ -29,6 +29,9 @@ def router_from_log(dev, secs=12):
     buf = b""; t0 = time.time()
     while time.time() - t0 < secs:
         buf += s.read(4096)
+        m = re.search(rb"router_bssid:\s*([0-9a-f:]{17})\s+channel=(\d+)", buf, re.I)
+        if m:
+            return "", int(m.group(2)), m.group(1).decode(errors="replace")
         m = re.search(rb"connected with (.+?), aid = \d+, channel (\d+).*?bssid = ([0-9a-f:]{17})", buf)
         if m:
             return m.group(1).decode(errors="replace"), int(m.group(2)), m.group(3).decode()
@@ -44,7 +47,11 @@ if __name__ == "__main__":
             r = router_from_log(p.device)
             if r:
                 ssid, ch, bssid = r
-                print(f'joined "{ssid}" on channel {ch}\n\nrouter_bssid: "{bssid}"'); break
+                if ssid:
+                    print(f'joined "{ssid}" on channel {ch}')
+                else:
+                    print(f'connected on channel {ch}; SSID not included in diagnostic log')
+                print(f'\nrouter_bssid: "{bssid}"'); break
         else:
             print("no board reported a WiFi connection — flash and provision one first (firmware/flash.py)")
         sys.exit()
