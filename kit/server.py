@@ -24,7 +24,7 @@ DATA = os.path.join(HERE, "..", "data"); os.makedirs(DATA, exist_ok=True)
 SESSIONS = os.path.join(DATA, "sessions")
 LAYOUT = os.path.join(DATA, "layout.json")        # where router + boards sit on the room map
 CALIB = os.path.join(DATA, "calib.npz")           # room-map calibration windows
-N_RAW = 64           # first 64 entries = the legacy LTF block, present in every packet type
+N_RAW = 64           # features currently use the first 64 complex entries; layout still depends on PHY/LTF type
 # 802.11 20 MHz: index 0 (DC) and 27-37 (guard band) carry nothing; the other 52 are real subcarriers
 VALID = np.r_[1:27, 38:64]
 N_SC = len(VALID)
@@ -41,10 +41,132 @@ TX_FLAG = 0x80
 SENDERS = kitconfig.senders(CFG)   # MAC -> "R" (router) / "1", "2", … (boards), from config.yaml
 logger = None
 
+# Local diagnostics for separating UDP arrival gaps from parser/filter drops.
+DIAG_LOCK = threading.Lock()
+DIAG = {"udp_datagrams": 0, "short_datagrams": 0, "csi_frames": 0,
+        "vitals_frames": 0, "unknown_magic": 0, "short_iq": 0,
+        "unmatched_untagged_length": 0, "unknown_tagged_sender": 0,
+        "router_frames_seen": 0, "router_bw20_seen": 0, "router_bw40_seen": 0,
+        "router_size_rejected": 0, "router_bandwidth_rejected": 0, "router_frames_used": 0,
+        "raw_lengths": {}, "router_used_lengths": {}, "router_rejected_lengths": {},
+        "router_seen_formats": {}, "router_used_formats": {}, "router_rejected_formats": {}}
+ACTIVITY_LOCK = threading.Lock()
+ACTIVITY = deque(maxlen=200)
+ACTIVITY_SEQ = 0
+ACTIVITY_RUN_ID = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}"
+CHANNEL_LOCK = threading.Lock()
+CHANNELS = {}
+CHANNEL_TIMEOUTS = {"CSI": 1.5}
+
+
+def diag_inc(name, detail=None):
+    with DIAG_LOCK:
+        DIAG[name] = DIAG.get(name, 0) + 1
+        if detail is not None:
+            key = str(detail)
+            DIAG["raw_lengths"][key] = DIAG["raw_lengths"].get(key, 0) + 1
+            bucket = ("router_used_lengths" if name == "router_frames_used" else
+                      "router_rejected_lengths" if name == "router_size_rejected" else None)
+            if bucket:
+                DIAG[bucket][key] = DIAG[bucket].get(key, 0) + 1
+
+
+def diag_format_inc(bucket, detail):
+    with DIAG_LOCK:
+        key = str(detail)
+        DIAG[bucket][key] = DIAG[bucket].get(key, 0) + 1
+
+
+def diag_snapshot():
+    with DIAG_LOCK:
+        return {k: (dict(v) if isinstance(v, dict) else v) for k, v in DIAG.items()}
+
+
+def diag_map_delta(before, after):
+    return {k: after.get(k, 0) - before.get(k, 0)
+            for k in set(before) | set(after) if after.get(k, 0) != before.get(k, 0)}
+
+
+def utc_iso(ts):
+    whole = int(ts)
+    millis = int((ts - whole) * 1000)
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(whole)) + f".{millis:03d}Z"
+
+
+def record_activity(source, kind, message, node_id, ts=None, **details):
+    global ACTIVITY_SEQ
+    ts = time.time() if ts is None else ts
+    with ACTIVITY_LOCK:
+        ACTIVITY_SEQ += 1
+        item = {"id": ACTIVITY_SEQ, "run_id": ACTIVITY_RUN_ID, "time_utc": utc_iso(ts), "source": source,
+                "kind": kind, "node_id": int(node_id), "message": message, **details}
+        ACTIVITY.append(item)
+    return item
+
+
+def note_channel_receive(source, node_id, wall, mono):
+    key = (source, int(node_id))
+    previous = None
+    with CHANNEL_LOCK:
+        state = CHANNELS.get(key)
+        if state is None:
+            CHANNELS[key] = {"last_wall": wall, "last_mono": mono, "missing": False}
+            kind = "started"
+        else:
+            previous = dict(state)
+            state.update(last_wall=wall, last_mono=mono, missing=False)
+            kind = "recovered" if previous["missing"] else None
+    label = "Frame CSI yang dipakai Signals" if source == "CSI" else "Telemetri UDP ESP32"
+    if kind == "started":
+        record_activity(source, kind, f"{label} mulai diterima.", node_id, wall)
+    elif kind == "recovered":
+        gap = max(0.0, mono - previous["last_mono"])
+        record_activity(source, kind, f"{label} diterima lagi setelah jeda {gap:.1f} detik.", node_id, wall,
+                         gap_seconds=round(gap, 3), gap_since_utc=utc_iso(previous["last_wall"]),
+                         ignored_bw20_frames=previous.get("ignored_bw20_frames", 0))
+
+
+def detect_channel_gaps(wall=None, mono=None):
+    wall = time.time() if wall is None else wall
+    mono = time.monotonic() if mono is None else mono
+    gaps = []
+    with CHANNEL_LOCK:
+        for (source, node_id), state in CHANNELS.items():
+            timeout = CHANNEL_TIMEOUTS.get(source)
+            if timeout is None:
+                continue
+            elapsed = mono - state["last_mono"]
+            if not state["missing"] and elapsed >= timeout:
+                state["missing"] = True
+                gaps.append((source, node_id, timeout, state["last_wall"], wall,
+                             state["last_mono"], mono))
+    for source, node_id, timeout, last_wall, detected_wall, last_mono, detected_mono in gaps:
+        label = "Frame CSI yang dipakai Signals" if source == "CSI" else "telemetri UDP ESP32"
+        ignored_bw20 = 0
+        if source == "CSI" and node_id in nodes:
+            n = nodes[node_id]
+            with n.lock:
+                ignored_bw20 = sum(last_mono <= t <= detected_mono for t in n.bw20_arrivals)
+            if ignored_bw20:
+                with CHANNEL_LOCK:
+                    state = CHANNELS.get((source, int(node_id)))
+                    if state is not None and state["missing"] and state["last_mono"] == last_mono:
+                        state["ignored_bw20_frames"] = ignored_bw20
+        record_activity(source, "missing", f"{label} tidak diterima selama ambang {timeout:.1f} detik.",
+                         node_id, last_wall + timeout, detected_at_utc=utc_iso(detected_wall),
+                         gap_since_utc=utc_iso(last_wall), threshold_seconds=timeout,
+                         ignored_bw20_frames=ignored_bw20)
+
+
+def activity_after(cursor):
+    with ACTIVITY_LOCK:
+        return [dict(item) for item in ACTIVITY if item["id"] > cursor]
+
 
 class SessionLogger:
     """Append accepted router-to-board CSI frames to one local, gitignored session."""
-    FIELDS = ("timestamp_utc", "monotonic_s", "node_id", "rssi", "n_subcarriers",
+    FIELDS = ("timestamp_utc", "monotonic_s", "node_id", "rssi", "frame_length_bytes",
+              "ppdu_type", "channel_bandwidth_mhz", "stbc", "n_subcarriers",
               "amplitudes", "packet_rate_pps", "label", "session_id", "trial_id",
               "split", "position")
 
@@ -54,9 +176,19 @@ class SessionLogger:
         s.started = time.monotonic()
         folder = os.path.join(SESSIONS, s.session_id)
         os.makedirs(folder, exist_ok=False)
+        s.lock = threading.Lock()
         s.csv_file = open(os.path.join(folder, "csi.csv"), "w", newline="", encoding="utf-8")
         s.writer = csv.DictWriter(s.csv_file, fieldnames=s.FIELDS)
         s.writer.writeheader()
+        s.diag_file = open(os.path.join(folder, "stream-diagnostics.csv"), "w", newline="", encoding="utf-8")
+        s.diag_fields = ("timestamp_utc", "monotonic_s", "interval_s", "udp_datagrams", "csi_frames",
+                         "vitals_frames", "unknown_magic", "short_datagrams", "short_iq",
+                         "unknown_tagged_sender", "unmatched_untagged_length", "router_frames_seen",
+                         "router_bw20_seen", "router_bw40_seen", "router_frames_used",
+                         "router_bandwidth_rejected", "router_size_rejected", "seen_formats_json",
+                         "used_formats_json", "rejected_formats_json")
+        s.diag_writer = csv.DictWriter(s.diag_file, fieldnames=s.diag_fields)
+        s.diag_writer.writeheader()
         meta = {
             "session_id": s.session_id,
             "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(start)),
@@ -67,11 +199,14 @@ class SessionLogger:
             "wifi_channel": 5,
             "people_count": None,
             "firmware_version": "RuView v0.8.8",
+            "frame_format_metadata": "PPDU type in CSI header byte 18; bandwidth flag bit 0 and STBC flag bit 2 in byte 19.",
+            "csi_bandwidth_filter_mhz": 40,
+            "csi_feature_subset": "First 64 complex CSI entries from LLTF; indices in kit/server.py VALID. Payload length and STBC do not change this selected width.",
+            "stream_diagnostics": "stream-diagnostics.csv stores one-second deltas for UDP/CSI arrival, bandwidth 20/40 MHz, filter decisions, and format counts.",
             "label_source": "manual baseline trial controls; blank outside active trials",
         }
         with open(os.path.join(folder, "meta.json"), "w", encoding="utf-8") as f:
             json.dump(meta, f, ensure_ascii=False, indent=2)
-        s.lock = threading.Lock()
         s.csv_path = os.path.join(folder, "csi.csv")
         s.trials_path = os.path.join(folder, "trials.csv")
         s.trials = open(s.trials_path, "w", newline="", encoding="utf-8")
@@ -109,13 +244,15 @@ class SessionLogger:
             s.active_trial = None
         return None
 
-    def write(s, nid, rssi, amp, arrivals, now):
+    def write(s, nid, rssi, frame_length_bytes, ppdu_type, bandwidth_mhz, stbc, amp, arrivals, now):
         rate = sum(1 for t in arrivals if now - t < 2.0) / 2.0
         with s.lock:
             s.writer.writerow({
                 "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
                 "monotonic_s": f"{time.monotonic() - s.started:.6f}",
-                "node_id": nid, "rssi": rssi, "n_subcarriers": len(amp),
+                "node_id": nid, "rssi": rssi, "frame_length_bytes": frame_length_bytes,
+                "ppdu_type": ppdu_type, "channel_bandwidth_mhz": bandwidth_mhz, "stbc": stbc,
+                "n_subcarriers": len(amp),
                 "amplitudes": json.dumps(amp.tolist(), separators=(",", ":")),
                 "packet_rate_pps": f"{rate:.3f}", "label": s.active_trial["label"] if s.active_trial else "",
                 "session_id": s.session_id,
@@ -125,10 +262,27 @@ class SessionLogger:
             })
             s.csv_file.flush()
 
+    def write_diagnostic_interval(s, end_wall, end_mono, interval_s, previous, current):
+        scalar_fields = ("udp_datagrams", "csi_frames", "vitals_frames", "unknown_magic", "short_datagrams",
+                         "short_iq", "unknown_tagged_sender", "unmatched_untagged_length", "router_frames_seen",
+                         "router_bw20_seen", "router_bw40_seen", "router_frames_used",
+                         "router_bandwidth_rejected", "router_size_rejected")
+        row = {key: current.get(key, 0) - previous.get(key, 0) for key in scalar_fields}
+        row.update({
+            "timestamp_utc": utc_iso(end_wall),
+            "monotonic_s": f"{end_mono - s.started:.3f}",
+            "interval_s": f"{interval_s:.3f}",
+            "seen_formats_json": json.dumps(diag_map_delta(previous["router_seen_formats"], current["router_seen_formats"]), separators=(",", ":")),
+            "used_formats_json": json.dumps(diag_map_delta(previous["router_used_formats"], current["router_used_formats"]), separators=(",", ":")),
+            "rejected_formats_json": json.dumps(diag_map_delta(previous["router_rejected_formats"], current["router_rejected_formats"]), separators=(",", ":")),
+        })
+        with s.lock:
+            s.diag_writer.writerow(row)
+            s.diag_file.flush()
+
 
 class Link:
-    """One transmitter -> receiver path. Within a link only the most common frame length is used
-    (different PPDU types from the same sender have different spectral shapes)."""
+    """One transmitter -> receiver path. Use the most common frame length for this link."""
 
     def __init__(s, key):
         s.key = key
@@ -136,10 +290,10 @@ class Link:
         s.sizes = {}; s.arrivals = deque(maxlen=400); s.rssi = None
         s.lock = threading.Lock()
 
-    def add(s, size, amp, now, rssi):
+    def add(s, size, amp, now, rssi, filter_size=True):
         with s.lock:
             s.sizes[size] = s.sizes.get(size, 0) + 1
-            if sum(s.sizes.values()) > 20 and size != max(s.sizes, key=s.sizes.get):
+            if filter_size and sum(s.sizes.values()) > 20 and size != max(s.sizes, key=s.sizes.get):
                 return False
             s.amp.append(amp); s.t.append(now); s.arrivals.append(now); s.rssi = rssi
             return True
@@ -154,9 +308,12 @@ class Node:
         s.amp = deque(maxlen=WINDOW)          # float32[N_SC] per frame
         s.t = deque(maxlen=WINDOW)
         s.arrivals = deque(maxlen=400)        # arrival times, for packets/s
+        s.bw20_arrivals = deque()              # ignored router 20 MHz frame arrival times
         s.rssi = s.noise = s.freq = None
         s.last_seq = None; s.received = 0; s.lost = 0
         s.n_sc_raw = 0
+        s.frame_length_bytes = None
+        s.channel_bandwidth_mhz = None
         s.other = 0                           # frames from other senders, ignored
         s.vitals = {}
         s.lock = threading.Lock()
@@ -166,19 +323,30 @@ nodes: dict[int, Node] = {}
 
 
 def parse(d, ip):
+    diag_inc("udp_datagrams")
     if len(d) < 4:
+        diag_inc("short_datagrams")
         return
     magic = struct.unpack_from("<I", d)[0]
     now = time.time()
     if magic == CSI_MAGIC and len(d) >= 20:
+        diag_inc("csi_frames")
         nid, nant = d[4], d[5]
         n_sc, freq, seq = struct.unpack_from("<HII", d, 6)
         rssi, noise = struct.unpack_from("<bb", d, 16)
         tagged = bool(d[19] & TX_FLAG) and len(d) >= 26
+        ppdu_type = int(d[18])
+        bandwidth_mhz = 40 if d[19] & 0x01 else 20
+        stbc = bool(d[19] & 0x04)
         raw = d[20:-6] if tagged else d[20:]
         src = SENDERS.get(":".join(f"{b:02x}" for b in d[-6:])) if tagged else ("R" if len(d) in USE_SIZES else None)
+        if tagged and src is None:
+            diag_inc("unknown_tagged_sender")
+        elif not tagged and src is None:
+            diag_inc("unmatched_untagged_length", len(d))
         iq = np.frombuffer(raw, np.int8).astype(np.float32)
         if len(iq) < 2 * N_RAW:
+            diag_inc("short_iq")
             return
         im, re = iq[0:2 * N_RAW:2], iq[1:2 * N_RAW:2]   # ESP-IDF order: imaginary, real
         amp = np.sqrt(im * im + re * re)[VALID]
@@ -189,20 +357,48 @@ def parse(d, ip):
             with n.lock:
                 n.other += 1
             return
+        format_key = f"len={len(raw)};ppdu={ppdu_type};bw={bandwidth_mhz};stbc={int(stbc)}"
+        if src == "R" and bandwidth_mhz != 40:
+            diag_inc("router_frames_seen")
+            diag_inc("router_bw20_seen")
+            diag_format_inc("router_seen_formats", format_key)
+            diag_inc("router_bandwidth_rejected", len(raw))
+            diag_format_inc("router_rejected_formats", format_key)
+            with n.lock:
+                n.ip = ip
+                n.other += 1
+                n.bw20_arrivals.append(time.monotonic())
+                cutoff = time.monotonic() - 60.0
+                while n.bw20_arrivals and n.bw20_arrivals[0] < cutoff:
+                    n.bw20_arrivals.popleft()
+            return
         key = f"{src}>{nid}"
-        kept = links.setdefault(key, Link(key)).add(len(raw), amp, now, rssi)
+        if src == "R":
+            diag_inc("router_frames_seen")
+            diag_inc("router_bw40_seen")
+            diag_format_inc("router_seen_formats", format_key)
+        kept = links.setdefault(key, Link(key)).add(len(raw), amp, now, rssi, filter_size=(src != "R"))
         if src != "R" or not kept:
+            if src == "R" and not kept:
+                diag_inc("router_size_rejected", len(raw))
+                diag_format_inc("router_rejected_formats", format_key)
             with n.lock:
                 n.ip = ip
                 if src == "R": n.other += 1
             return
         with n.lock:   # the router link also feeds the per-board card on the signals page
             n.ip, n.rssi, n.noise, n.freq, n.n_sc_raw = ip, rssi, noise, freq, len(iq) // 2
+            n.frame_length_bytes = len(raw)
+            n.channel_bandwidth_mhz = bandwidth_mhz
             n.received += 1
             n.amp.append(amp); n.t.append(now); n.arrivals.append(now)
+            diag_inc("router_frames_used", len(raw))
+            diag_format_inc("router_used_formats", format_key)
             if logger is not None:
-                logger.write(nid, rssi, amp, n.arrivals, now)
+                logger.write(nid, rssi, len(raw), ppdu_type, bandwidth_mhz, stbc, amp, n.arrivals, now)
+        note_channel_receive("CSI", nid, now, time.monotonic())
     elif magic == VITALS_MAGIC and len(d) >= 32:
+        diag_inc("vitals_frames")
         nid, flags, br = struct.unpack_from("<BBH", d, 4)
         motion, presence = struct.unpack_from("<ff", d, 16)
         n = nodes.setdefault(nid, Node(nid))
@@ -211,6 +407,9 @@ def parse(d, ip):
             n.vitals = {"presence": bool(flags & 1), "fall": bool(flags & 2), "motion": bool(flags & 4),
                         "breathing_bpm": br / 100.0, "motion_energy": motion, "presence_score": presence,
                         "n_persons": d[13], "t": now}
+        note_channel_receive("ESP32", nid, now, time.monotonic())
+    else:
+        diag_inc("unknown_magic")
 
 
 def udp_loop():
@@ -226,15 +425,49 @@ def udp_loop():
             print("parse error:", e, flush=True)
 
 
+def diagnostics_loop():
+    """Persist one-second counter deltas so CSI gaps can be separated from bandwidth filtering."""
+    previous = diag_snapshot()
+    previous_mono = time.monotonic()
+    while True:
+        time.sleep(1.0)
+        end_wall = time.time()
+        end_mono = time.monotonic()
+        current = diag_snapshot()
+        try:
+            if logger is not None:
+                logger.write_diagnostic_interval(end_wall, end_mono, end_mono - previous_mono, previous, current)
+        except Exception as e:
+            print(f"diagnostic logger error: {e!r}", flush=True)
+        previous, previous_mono = current, end_mono
+
+
 def snapshot(since):
     """Frames newer than `since` per node, quantised to uint8, plus stats."""
     out, now = {}, time.time()
     for nid, n in sorted(nodes.items()):
         with n.lock:
+            cutoff_mono = time.monotonic() - 60.0
+            while n.bw20_arrivals and n.bw20_arrivals[0] < cutoff_mono:
+                n.bw20_arrivals.popleft()
+            bw20_count_60s = len(n.bw20_arrivals)
+            bw20_age = max(0.0, time.monotonic() - n.bw20_arrivals[-1]) if n.bw20_arrivals else None
             t = np.array(n.t); A = np.array(n.amp) if n.amp else np.zeros((0, N_SC), np.float32)
             arr = [x for x in n.arrivals if now - x < 2.0]
             vit = dict(n.vitals)
-            info = {"ip": n.ip, "rssi": n.rssi, "noise": n.noise, "freq": n.freq, "n_sc_raw": n.n_sc_raw,
+            channel = None
+            if n.freq is not None:
+                if 2412 <= n.freq <= 2472 and (n.freq - 2407) % 5 == 0:
+                    channel = (n.freq - 2407) // 5
+                elif n.freq == 2484:
+                    channel = 14
+            snr_db = n.rssi - n.noise if n.rssi is not None and n.noise is not None else None
+            info = {"ip": n.ip, "rssi": n.rssi, "noise": n.noise, "snr_db": snr_db,
+                    "freq": n.freq, "channel": channel, "n_sc_raw": n.n_sc_raw,
+                    "frame_length_bytes": n.frame_length_bytes,
+                    "channel_bandwidth_mhz": n.channel_bandwidth_mhz,
+                    "bw20_count_60s": bw20_count_60s, "bw20_age": bw20_age,
+                    "n_sc_valid": N_SC, "frames_used": n.received,
                     "pps": len(arr) / 2.0, "used": n.received / max(1, n.received + n.other),
                     "age": now - t[-1] if len(t) else None}
         new = A[t > since] if len(t) else A
@@ -426,7 +659,9 @@ calib = None     # where in the room (labels = spots on the floor plan)
 # skeleton ~10x/s (it never sends video). While recording, every 0.5 s the WiFi feature over all
 # links is stored with the camera's majority label over the same 1.5 s. The WiFi model never sees
 # the camera at prediction time.
-MOVE = os.path.join(DATA, "movement.npz")
+# Prior movement samples were recorded before the fixed 40 MHz policy; preserve them but do not
+# train or infer with a mixture of channel widths.
+MOVE = os.path.join(DATA, "movement-bw40.npz")
 MOVE_WIN = 1.5
 
 
@@ -645,6 +880,8 @@ class H(SimpleHTTPRequestHandler):
         pass
 
     def do_GET(s):
+        if s.path.startswith("/api/diag"):
+            return s.send_json(diag_snapshot())
         if s.path.startswith("/api/trial/status"):
             if logger is None:
                 return s.send_json({"logger_running": False, "active": None})
@@ -658,16 +895,21 @@ class H(SimpleHTTPRequestHandler):
             s.send_header("Content-Type", "text/event-stream"); s.send_header("Cache-Control", "no-cache")
             s.end_headers()
             since = time.time() - 10
+            activity_cursor = 0
             try:
                 while True:
                     now = time.time()
+                    detect_channel_gaps(now, time.monotonic())
+                    activity = activity_after(activity_cursor)
+                    if activity:
+                        activity_cursor = activity[-1]["id"]
                     msg = {"t": now, "nodes": snapshot(since), "links": link_stats(now), "calib": calib.summary(), "estimate": calib.estimate(now),
-                           "move": movement.summary(), "move_est": movement.estimate(now, camera),
+                           "move": movement.summary(), "move_est": movement.estimate(now, camera), "activity": activity,
                            "cam": {**dict(zip(("label", "age"), camera.latest(now))), "tabs": camera.tabs_active(now)}}
                     s.wfile.write(f"data: {json.dumps(msg)}\n\n".encode())
                     s.wfile.flush(); since = now
                     time.sleep(1 / 15)
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 return
         if s.path.startswith("/api/layout"):
             return s.send_json(read_json(LAYOUT, {}))
@@ -731,6 +973,7 @@ class H(SimpleHTTPRequestHandler):
 
 if __name__ == "__main__":
     logger = SessionLogger()
+    threading.Thread(target=diagnostics_loop, daemon=True).start()
     threading.Thread(target=udp_loop, daemon=True).start()
     calib = Calib()
     movement = Movement()

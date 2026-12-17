@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WiFi Live</title>
+<style>
+/* Signals dashboard: retain the kit's cyan/amber palette and let the layout reflow. */
+@font-face { font-family: "Inter"; src: url(assets/fonts/inter-500.woff2) format("woff2"); font-weight: 500; }
+@font-face { font-family: "Inter"; src: url(assets/fonts/inter-700.woff2) format("woff2"); font-weight: 700; }
+@font-face { font-family: "JetBrains Mono"; src: url(assets/fonts/jbmono-400.woff2) format("woff2"); font-weight: 400; }
+@font-face { font-family: "JetBrains Mono"; src: url(assets/fonts/jbmono-600.woff2) format("woff2"); font-weight: 600; }
+:root { --ground:#0b0e19; --panel:rgba(18,23,40,.78); --line:rgba(160,175,210,.16); --ink:#eef1f8; --ink-2:#9aa3b8; --ink-3:#5d6680; --wifi:#38e1ff; --test:#ffb547; }
+* { box-sizing:border-box; margin:0; padding:0; }
+html,body { min-height:100%; background:var(--ground); color:var(--ink); font-family:"Inter",sans-serif; overflow-x:hidden; -webkit-font-smoothing:antialiased; }
+#viewport { position:relative; min-height:100vh; }
+#stage { position:relative; isolation:isolate; width:min(100%,1720px); min-height:100vh; margin:0 auto; padding:clamp(20px,3.2vw,52px); display:grid; grid-template-rows:auto 1fr auto; gap:24px; }
+.bg { position:fixed; inset:0; z-index:-1; width:100%; height:100%; object-fit:cover; }
+.topbar { display:flex; justify-content:space-between; align-items:flex-end; gap:20px; }
+.title { font-size:clamp(38px,5vw,68px); font-weight:700; letter-spacing:-.03em; line-height:1; }
+.acc { color:var(--wifi); }
+.status { font-family:"JetBrains Mono"; font-size:clamp(13px,1.35vw,19px); color:var(--ink-2); text-align:right; }
+.dashboard-grid { min-width:0; display:grid; grid-template-columns:minmax(0,.9fr) minmax(0,1.1fr); gap:22px; align-items:stretch; }
+#nodes { min-width:0; display:grid; grid-template-columns:minmax(0,1fr); gap:18px; align-content:start; }
+/* Node colours match each board's LED (firmware: node 1 red, 2 green, 3 blue). Their only job is identity. */
+.node,#activity-panel,#room { min-width:0; background:var(--panel); border:1px solid var(--line); border-radius:18px; }
+.node { --node:#9aa3b8; border-top:4px solid var(--node); padding:clamp(16px,1.8vw,26px); }
+.node-h { display:flex; align-items:center; gap:10px; font-size:clamp(18px,1.65vw,26px); font-weight:700; }
+.dot { flex:0 0 auto; width:14px; height:14px; border-radius:50%; border:3px solid var(--node); background:transparent; }
+.dot.live { background:var(--node); box-shadow:0 0 14px var(--node); }
+.cname { font-size:clamp(13px,1.2vw,18px); font-weight:500; color:var(--node); }
+.node-state { margin-left:2px; color:var(--wifi); font-size:12px; font-weight:500; }
+.node-state.stale { color:var(--test); }
+.ip { margin-left:auto; font-family:"JetBrains Mono"; font-size:clamp(12px,1.2vw,17px); color:var(--ink-3); font-weight:400; overflow-wrap:anywhere; text-align:right; }
+.heat-head { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; margin-top:15px; }
+.heat-title { font-size:15px; font-weight:700; }
+.heat-caption,.view-label,.heat-meaning { color:var(--ink-3); font-size:11px; line-height:1.45; }
+.view-label { text-align:right; }
+.node canvas { display:block; width:100%; height:clamp(190px,22vw,300px); margin-top:8px; border-radius:10px; background:#0b0e19; }
+.overview { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin-top:15px; padding-top:13px; border-top:1px solid var(--line); }
+.overview-item { min-width:0; }
+.overview-label { display:block; color:var(--ink-2); font-size:12px; }
+.overview-value { display:block; margin-top:3px; font-family:"JetBrains Mono"; font-size:clamp(22px,2vw,30px); font-weight:600; overflow-wrap:anywhere; }
+.overview-help { display:block; color:var(--ink-3); font-size:11px; line-height:1.35; }
+.bandwidth-state { margin-top:12px; padding:10px 12px; border:1px solid var(--line); border-radius:10px; color:var(--ink-2); font-size:12px; line-height:1.45; }
+.bandwidth-state.filtered { border-color:rgba(255,181,71,.4); color:#ffd08a; background:rgba(255,181,71,.06); }
+.technical-details { margin-top:14px; border-top:1px solid var(--line); padding-top:12px; }
+.technical-details summary { color:var(--ink-2); font-size:13px; cursor:pointer; }
+.stats { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px 10px; margin-top:14px; }
+.stat b { display:block; font-family:"JetBrains Mono"; font-weight:600; font-size:clamp(19px,1.7vw,28px); overflow-wrap:anywhere; }
+.stat span { font-size:clamp(12px,1.05vw,15px); color:var(--ink-2); }
+.glossary { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px 16px; margin-top:14px; padding-top:12px; border-top:1px solid var(--line); list-style:none; }
+.glossary li { color:var(--ink-2); font-size:11px; line-height:1.45; }
+.glossary b { color:var(--ink); }
+.pres { margin-top:12px; font-size:clamp(12px,1.1vw,16px); color:var(--ink-3); font-family:"JetBrains Mono"; overflow-wrap:anywhere; }
+.pres.on { color:var(--wifi); }
+#activity-panel { display:flex; flex-direction:column; padding:clamp(16px,1.8vw,26px); }
+.activity-head { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; }
+.activity-title { font-size:clamp(18px,1.6vw,24px); font-weight:700; }
+.activity-subtitle,.activity-note { margin-top:6px; color:var(--ink-3); font-size:13px; line-height:1.5; }
+.stream-state { flex:0 0 auto; display:inline-flex; align-items:center; gap:7px; color:var(--ink-2); font:12px "JetBrains Mono"; }
+.stream-state::before { content:""; width:8px; height:8px; border-radius:50%; background:var(--test); }
+.stream-state.connected::before { background:#4ade80; }
+#activity-list { display:grid; align-content:start; gap:8px; min-height:220px; max-height:clamp(300px,43vh,560px); margin-top:16px; overflow:auto; padding-right:4px; }
+.activity-empty { align-self:center; padding:20px 8px; color:var(--ink-3); text-align:center; font-size:14px; }
+.activity-item { display:grid; grid-template-columns:minmax(175px,220px) minmax(0,1fr); gap:12px; padding:10px 11px; border:1px solid var(--line); border-radius:10px; background:rgba(11,14,25,.45); }
+.activity-time { color:var(--ink-2); font:11px/1.5 "JetBrains Mono"; white-space:pre-line; }
+.activity-message { font-size:13px; line-height:1.45; overflow-wrap:anywhere; }
+.activity-detail { color:var(--ink-2); font-size:11px; }
+.activity-source { display:inline-block; margin-right:7px; color:var(--wifi); font:11px "JetBrains Mono"; }
+.activity-source.esp { color:#4ade80; }
+.activity-item.missing { border-color:rgba(255,181,71,.35); }
+.activity-item.missing .activity-source { color:var(--test); }
+#room { display:flex; align-items:center; gap:28px; padding:18px 22px; }
+#room .big { flex:0 0 210px; }
+#room .big b { display:block; font-family:"JetBrains Mono"; font-weight:600; font-size:clamp(42px,5vw,64px); color:var(--wifi); line-height:1; }
+#room .big span { display:block; font-size:16px; color:var(--ink-2); }
+#room .big small { display:block; margin-top:4px; color:var(--ink-3); font-size:11px; line-height:1.4; }
+#room canvas { display:block; flex:1 1 auto; min-width:0; width:100%; height:100px; }
+#hint { justify-self:end; font-size:12px; color:var(--ink-3); }
+@media (max-width:900px) {
+  #stage { gap:18px; }
+  .dashboard-grid { grid-template-columns:minmax(0,1fr); }
+  .node canvas { height:clamp(210px,38vw,300px); }
+  .overview { gap:7px; }
+  .glossary { grid-template-columns:1fr; }
+  #activity-list { max-height:360px; }
+}
+@media (max-width:560px) {
+  #stage { padding:18px 14px 14px; gap:14px; }
+  .topbar { align-items:flex-start; flex-direction:column; gap:10px; }
+  .status { text-align:left; }
+  .node-h { gap:8px; }
+  .node canvas { height:210px; }
+  .heat-head { flex-direction:column; gap:3px; }
+  .view-label { text-align:left; }
+  .overview-value { font-size:22px; }
+  .stats { grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px 8px; }
+  #activity-panel { padding:15px; }
+  .activity-head { align-items:flex-start; }
+  .stream-state { font-size:11px; }
+  #activity-list { min-height:180px; max-height:320px; }
+  .activity-item { grid-template-columns:1fr; gap:3px; }
+  #room { align-items:flex-start; flex-direction:column; gap:10px; padding:16px; }
+  #room .big { flex-basis:auto; }
+  #room canvas { flex:none; height:90px; }
+  #hint { justify-self:center; text-align:center; }
+}
+</style>
+</head>
+<body>
+<div id="viewport"><main id="stage">
+  <img class="bg" src="assets/bg-16x9.png" alt="">
+  <header class="topbar">
+    <div class="title">My WiFi, <span class="acc">live</span></div>
+    <div class="status" id="status">Menunggu data dari ESP32…</div>
+  </header>
+  <section class="dashboard-grid" aria-label="Live CSI and activity">
+    <div id="nodes"></div>
+    <section id="activity-panel" aria-labelledby="activity-title">
+      <div class="activity-head">
+        <div><h2 class="activity-title" id="activity-title">Riwayat data diterima</h2>
+          <p class="activity-subtitle">WIB · jeda tercatat setelah 1,5 detik tanpa frame CSI.</p></div>
+        <span class="stream-state" id="stream-state" title="Koneksi halaman ini ke server di komputer">Menyambung ke PC</span>
+      </div>
+      <div id="activity-list" role="log" aria-live="off"><p class="activity-empty">Menunggu data CSI atau status ESP32…</p></div>
+      <p class="activity-note">ESP32: hanya pesan status yang dikirim lewat WiFi tampil di sini; log USB serial belum dialirkan.</p>
+    </section>
+  </section>
+  <section id="room" aria-label="Variasi pola sinyal CSI">
+    <div class="big"><b id="room-motion">–</b><span>Perubahan pola CSI</span><small>Ringkasan variasi amplitudo, bukan kepastian ada orang bergerak · sekitar 30 detik terakhir</small></div>
+    <canvas id="room-chart"></canvas>
+  </section>
+  <footer id="hint"><a href="/movement.html" style="color:#9aa3b8">Training</a> · V: ganti tampilan grafik · F: layar penuh</footer>
+</main></div>
+<script>
+"use strict";
+const $ = s => document.querySelector(s);
+const WIB_DATE_FORMAT = new Intl.DateTimeFormat("id-ID", { timeZone: "Asia/Jakarta", weekday: "long", day: "numeric", month: "long", year: "numeric" });
+const WIB_TIME_FORMAT = new Intl.DateTimeFormat("id-ID", { timeZone: "Asia/Jakarta", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+const COUNT_FORMAT = new Intl.NumberFormat("id-ID");
+// board colours come from config.yaml (they match each board's LED)
+const HEX = { red: "#ff5a5a", green: "#4ade80", blue: "#5b8cff", yellow: "#f5d547", magenta: "#e879f9", cyan: "#38e1ff", white: "#eef1f8" };
+const NODE_COLOURS = {};
+const nodeConfigReady = fetch("/api/config").then(r => r.json()).then(c => c.boards.forEach(b => { NODE_COLOURS[b.id] = [HEX[b.colour] || HEX.white, b.colour]; })).catch(() => {});
+const N_SC = 52, WIN = 500;
+let view = "change";             // "change" = deviation from each band's recent average (movement pops); "raw" = amplitude
+const nodes = {};                 // id -> {frames:[], el, canvas, motion:[]}
+const roomHist = [];
+
+function size(c) {
+  const rect = c.getBoundingClientRect(), k = window.devicePixelRatio || 1;
+  c.cssW = Math.max(1, rect.width); c.cssH = Math.max(1, rect.height);
+  c.width = Math.round(c.cssW * k); c.height = Math.round(c.cssH * k);
+  c.getContext("2d").setTransform(k, 0, 0, k, 0, 0);
+}
+function fit() {
+  for (const n of Object.values(nodes)) { size(n.canvas); drawHeat(n); }
+  size($("#room-chart")); drawRoom();
+}
+size($("#room-chart"));
+
+const LUT = (() => { const st = [[0,[11,14,25]],[.35,[16,52,92]],[.65,[31,150,196]],[.85,[56,225,255]],[1,[236,252,255]]]; const o = [];
+  for (let i = 0; i < 256; i++) { const v = i / 255; let k = 0; while (k < st.length - 2 && v > st[k + 1][0]) k++; const [a, ca] = st[k], [b, cb] = st[k + 1], t = (v - a) / (b - a); o.push(`rgb(${ca.map((c, j) => Math.round(c + (cb[j] - c) * t)).join(",")})`); } return o; })();
+
+function nodeEl(id) {
+  const el = document.createElement("div"); el.className = "node";
+  const c = NODE_COLOURS[id] || ["#9aa3b8", "grey"]; el.style.setProperty("--node", c[0]);
+  el.innerHTML = `<div class="node-h"><div class="dot"></div>Node ${id}<span class="cname">${c[1]}</span><span class="node-state">Menunggu CSI</span><span class="ip"></span></div>
+    <div class="heat-head">
+      <div><h3 class="heat-title">Pola sinyal WiFi (CSI)</h3><p class="heat-caption">Baris = subcarrier · kiri = paket lama · kanan = paket terbaru</p></div>
+      <span class="view-label">Mode: perubahan relatif · V untuk amplitudo mentah</span>
+    </div>
+    <p class="heat-meaning">Warna terang berarti amplitudo lebih tinggi dari rata-rata subcarrier tersebut.</p>
+    <canvas></canvas>
+    <div class="overview">
+      <div class="overview-item"><span class="overview-label">Frame CSI dipakai Signals</span><b class="overview-value pps">–</b><span class="overview-help">rata-rata frame 40 MHz per detik (2 dtk)</span></div>
+      <div class="overview-item"><span class="overview-label">Sinyal diterima</span><b class="overview-value rssi">–</b><span class="overview-help">RSSI dalam dBm</span></div>
+      <div class="overview-item"><span class="overview-label">Pola berubah</span><b class="overview-value variation">–</b><span class="overview-help">indeks relatif, bukan persen</span></div>
+    </div>
+    <p class="bandwidth-state" aria-live="polite">Menunggu ringkasan format frame…</p>
+    <details class="technical-details">
+      <summary>Lihat 10 detail teknis dan arti istilah</summary>
+      <div class="stats">
+        <div class="stat"><b class="loss">–</b><span>Frame router dipakai server</span></div>
+        <div class="stat"><b class="noise">–</b><span>Noise floor (dBm)</span></div>
+        <div class="stat"><b class="snr">–</b><span>SNR perkiraan (dB)</span></div>
+        <div class="stat"><b class="subcarriers">–</b><span>Subcarrier dianalisis</span></div>
+        <div class="stat"><b class="iq-pairs">–</b><span>Pasangan I/Q frame terakhir</span></div>
+        <div class="stat"><b class="channel">–</b><span>Kanal / frekuensi (MHz)</span></div>
+        <div class="stat"><b class="frames">–</b><span>Frame sejak server mulai</span></div>
+        <div class="stat"><b class="freshness">–</b><span>Umur frame terakhir</span></div>
+        <div class="stat"><b class="frame-length">–</b><span>Panjang frame terakhir (byte)</span></div>
+        <div class="stat"><b class="bandwidth">–</b><span>Lebar kanal frame dipakai (MHz)</span></div>
+      </div>
+      <ul class="glossary">
+        <li><b>RSSI:</b> kekuatan sinyal yang diterima board; nilai lebih dekat ke 0 biasanya lebih kuat.</li>
+        <li><b>SNR:</b> perkiraan jarak sinyal dari noise, dihitung dari RSSI dikurangi noise floor.</li>
+        <li><b>Subcarrier:</b> bagian-bagian kecil frekuensi WiFi yang amplitudonya dianalisis.</li>
+        <li><b>Indeks variasi:</b> perubahan amplitudo relatif dalam sekitar 1 detik; bukan hasil deteksi aktivitas.</li>
+        <li><b>Frame router dipakai:</b> persentase frame yang lolos filter server; bukan ukuran kualitas WiFi.</li>
+        <li><b>Pasangan I/Q:</b> data mentah untuk menghitung amplitudo; jumlahnya dapat berubah antarjenis frame.</li>
+        <li><b>Format CSI:</b> Signals saat ini memakai frame kanal 40 MHz; kanal 20 MHz diabaikan agar lebar spektrum fiturnya tetap sama. Ukuran frame, tipe PPDU, lebar kanal, dan STBC dicatat untuk audit.</li>
+        <li><b>Catatan aliran:</b> paket UDP bisa sampai ke PC tetapi tidak dipakai bila tidak lolos filter; jeda di log berarti jeda frame yang dipakai Signals, bukan bukti WiFi mati.</li>
+      </ul>
+    </details>
+    <p class="pres">Telemetri ESP32 belum diterima.</p>`;
+  const ids = Object.keys(nodes).map(Number).concat(id).sort((a, b) => a - b);
+  $("#nodes").insertBefore(el, $("#nodes").children[ids.indexOf(id)] || null);
+  const node = { frames: [], el, canvas: el.querySelector("canvas") };
+  size(node.canvas);
+  return node;
+}
+
+function drawHeat(n) {
+  const ctx = n.canvas.getContext("2d"), F = n.frames, W = n.canvas.cssW, H = n.canvas.cssH; ctx.fillStyle = "#0b0e19"; ctx.fillRect(0, 0, W, H);
+  if (F.length < 2) return;
+  // per-band mean over the window (for the "change" view) and a global max (for "raw")
+  const mean = new Float32Array(N_SC); let mx = 1;
+  for (const f of F) for (let k = 0; k < N_SC; k++) { mean[k] += f[k]; if (f[k] > mx) mx = f[k]; }
+  for (let k = 0; k < N_SC; k++) mean[k] /= F.length;
+  const cw = W / WIN, rh = H / N_SC, x0 = W - F.length * cw;
+  for (let i = 0; i < F.length; i++) for (let k = 0; k < N_SC; k++) {
+    const v = view === "raw" ? F[i][k] / mx : 0.5 + (F[i][k] - mean[k]) / (2 * Math.max(4, mean[k] * 0.5));
+    ctx.fillStyle = LUT[Math.max(0, Math.min(255, Math.round(v * 255)))];
+    ctx.fillRect(x0 + i * cw, H - (k + 1) * rh, Math.ceil(cw), Math.ceil(rh));
+  }
+}
+
+function drawRoom() {
+  const c = $("#room-chart"), ctx = c.getContext("2d"), W = c.cssW, H = c.cssH; ctx.clearRect(0, 0, W, H);
+  const mx = Math.max(0.15, ...roomHist);
+  ctx.strokeStyle = "rgba(160,175,210,.16)"; ctx.beginPath(); ctx.moveTo(0, H - 1); ctx.lineTo(W, H - 1); ctx.stroke();
+  ctx.strokeStyle = "#38e1ff"; ctx.lineWidth = 3; ctx.beginPath();
+  roomHist.forEach((v, i) => { const x = W - (roomHist.length - 1 - i) * (W / 449), y = H - 4 - (v / mx) * (H - 12); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+  ctx.stroke();
+}
+
+const seenActivity = new Set();
+function formatWib(iso) {
+  const date = new Date(iso), millis = String(date.getUTCMilliseconds()).padStart(3, "0");
+  return `${WIB_DATE_FORMAT.format(date)}\n${WIB_TIME_FORMAT.format(date)}.${millis} WIB`;
+}
+function formatAge(seconds) {
+  if (seconds < 1) return `baru saja (${seconds.toFixed(2)} dtk)`;
+  if (seconds < 60) return `${Math.round(seconds)} dtk lalu`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} mnt lalu`;
+  return `${Math.floor(seconds / 3600)} jam lalu`;
+}
+function activityText(item) {
+  if (item.source === "CSI" && item.kind === "started") return "Frame CSI yang dipakai Signals mulai masuk.";
+  if (item.source === "CSI" && item.kind === "missing") {
+    const n = Number(item.ignored_bw20_frames || 0);
+    return n > 0
+      ? `Frame 40 MHz jeda lebih dari ${item.threshold_seconds ?? 1.5} dtk. Saat jeda terdeteksi, PC sudah menerima ${COUNT_FORMAT.format(n)} frame 20 MHz sejak frame 40 MHz terakhir; frame itu belum dipakai.`
+      : `Frame 40 MHz yang dipakai Signals jeda lebih dari ${item.threshold_seconds ?? 1.5} dtk; belum ada frame 20 MHz yang terdeteksi pada awal jeda.`;
+  }
+  if (item.source === "CSI" && item.kind === "recovered") {
+    const n = Number(item.ignored_bw20_frames || 0);
+    return n > 0
+      ? `Frame 40 MHz kembali setelah ${Number(item.gap_seconds).toFixed(1)} dtk; pada awal jeda ada ${COUNT_FORMAT.format(n)} frame 20 MHz yang diterima tetapi tidak dipakai.`
+      : `Frame 40 MHz kembali setelah jeda ${Number(item.gap_seconds).toFixed(1)} dtk.`;
+  }
+  if (item.source === "ESP32" && item.kind === "started") return "Telemetri status ESP32 diterima.";
+  if (item.source === "ESP32" && item.kind === "recovered") return `Telemetri ESP32 kembali setelah jeda ${Number(item.gap_seconds).toFixed(1)} dtk.`;
+  return item.message;
+}
+function addActivity(item) {
+  const key = `${item.run_id}:${item.id}`;
+  if (seenActivity.has(key)) return;
+  seenActivity.add(key);
+  const list = $("#activity-list"), empty = list.querySelector(".activity-empty");
+  if (empty) empty.remove();
+  const row = document.createElement("article"); row.className = `activity-item${item.kind === "missing" ? " missing" : ""}`;
+  const stamp = document.createElement("time"); stamp.className = "activity-time"; stamp.dateTime = item.time_utc;
+  stamp.textContent = formatWib(item.time_utc); stamp.title = "Waktu kejadian dalam WIB";
+  const message = document.createElement("div"); message.className = "activity-message";
+  const source = document.createElement("span"); source.className = `activity-source${item.source === "ESP32" ? " esp" : ""}`;
+  source.textContent = `${item.source} · Node ${item.node_id}`;
+  message.append(source, document.createTextNode(activityText(item)));
+  if (item.kind === "missing" && item.gap_since_utc) {
+    const detail = document.createElement("small"); detail.className = "activity-detail";
+    detail.textContent = `Paket terakhir pukul ${WIB_TIME_FORMAT.format(new Date(item.gap_since_utc))} WIB`;
+    detail.title = formatWib(item.gap_since_utc); message.append(document.createElement("br"), detail);
+  }
+  if (item.detected_at_utc) message.title = `Jeda terdeteksi pada ${formatWib(item.detected_at_utc)}`;
+  row.append(stamp, message); list.append(row);
+  while (list.children.length > 100) list.firstElementChild.remove();
+  list.scrollTop = list.scrollHeight;
+}
+
+const es = new EventSource("/stream");
+es.onopen = () => { $("#stream-state").textContent = "Server PC live"; $("#stream-state").classList.add("connected"); };
+es.onerror = () => { $("#stream-state").textContent = "Menyambung ke PC"; $("#stream-state").classList.remove("connected"); };
+es.onmessage = async ev => {
+  await nodeConfigReady;
+  const msg = JSON.parse(ev.data); let live = 0, motions = [];
+  for (const item of (msg.activity || [])) addActivity(item);
+  for (const [ids, d] of Object.entries(msg.nodes)) {
+    const id = +ids; const n = nodes[id] || (nodes[id] = nodeEl(id));
+    for (const f of d.frames) n.frames.push(f); if (n.frames.length > WIN) n.frames.splice(0, n.frames.length - WIN);
+    const ok = d.age != null && d.age < 1.5; live += ok;
+    n.el.querySelector(".dot").className = "dot" + (ok ? " live" : ""); n.el.classList.toggle("is-stale", !ok);
+    const bw20Available = d.bw20_count_60s != null;
+    const recent20 = bw20Available ? Number(d.bw20_count_60s) : 0;
+    const state = n.el.querySelector(".node-state");
+    state.textContent = ok ? "Data masuk" : recent20 > 0 ? "Jeda 40 MHz · 20 MHz masuk" : "Jeda frame 40 MHz";
+    state.classList.toggle("stale", !ok);
+    n.el.querySelector(".ip").textContent = d.ip || "";
+    n.el.querySelector(".pps").textContent = d.pps.toFixed(0);
+    n.el.querySelector(".rssi").textContent = d.rssi ?? "–";
+    n.el.querySelector(".loss").textContent = (100 * d.used).toFixed(0) + "%";
+    n.el.querySelector(".noise").textContent = d.noise == null ? "–" : d.noise;
+    n.el.querySelector(".snr").textContent = d.snr_db == null ? "–" : d.snr_db.toFixed(1);
+    n.el.querySelector(".subcarriers").textContent = COUNT_FORMAT.format(d.n_sc_valid || 0);
+    n.el.querySelector(".iq-pairs").textContent = COUNT_FORMAT.format(d.n_sc_raw || 0);
+    n.el.querySelector(".channel").textContent = `${d.channel ?? "–"} / ${d.freq ?? "–"}`;
+    n.el.querySelector(".frames").textContent = COUNT_FORMAT.format(d.frames_used || 0);
+    n.el.querySelector(".variation").textContent = d.motion.toFixed(2);
+    n.el.querySelector(".freshness").textContent = d.age == null ? "–" : `${d.age.toFixed(2)} dtk`;
+    n.el.querySelector(".frame-length").textContent = d.frame_length_bytes == null ? "–" : COUNT_FORMAT.format(d.frame_length_bytes);
+    n.el.querySelector(".bandwidth").textContent = d.channel_bandwidth_mhz == null ? "–" : d.channel_bandwidth_mhz;
+    const formatState = n.el.querySelector(".bandwidth-state");
+    formatState.classList.toggle("filtered", recent20 > 0);
+    formatState.textContent = !bw20Available
+      ? "Hitungan frame 20 MHz belum tersedia pada server aktif. Mulai ulang server untuk mengaktifkan penjelasan format ini."
+      : recent20 > 0
+      ? `${COUNT_FORMAT.format(recent20)} frame CSI 20 MHz diterima dalam 60 detik terakhir, tetapi belum dipakai Signals karena model saat ini memakai 40 MHz${d.bw20_age == null ? "." : `; frame 20 MHz terakhir ${formatAge(d.bw20_age)}.`}`
+      : ok
+        ? "Tidak ada frame 20 MHz yang terdeteksi dalam 60 detik terakhir; data Signals memakai frame 40 MHz."
+        : "Belum ada frame 40 MHz baru. Tidak ada frame 20 MHz yang terdeteksi dalam 60 detik terakhir; status ini sendiri belum memastikan penyebab jeda.";
+    const v = d.vitals || {}, p = n.el.querySelector(".pres");
+    if (v.t) {
+      const telemetryAge = Math.max(0, msg.t - v.t);
+      p.textContent = `Laporan ESP32 terakhir: ${v.presence ? "ada orang" : "tidak mendeteksi orang"} · energi gerak ${v.motion_energy.toFixed(2)} · ${formatAge(telemetryAge)}`;
+      p.title = "Status ini berasal dari paket telemetri firmware ESP32, bukan kesimpulan model CSI di komputer.";
+    } else p.textContent = "Telemetri status ESP32 belum diterima.";
+    if (ok) motions.push(d.motion);
+    drawHeat(n);
+  }
+  const m = motions.length ? motions.reduce((a, b) => a + b, 0) / motions.length : 0;
+  roomHist.push(m); if (roomHist.length > 450) roomHist.shift();
+  $("#room-motion").textContent = m.toFixed(2); drawRoom();
+  const n = Object.keys(msg.nodes).length;
+  $("#status").textContent = !n ? "Menunggu data dari ESP32…" : live
+    ? `${live} dari ${n} node aktif · ${(msg.nodes[Object.keys(msg.nodes)[0]].freq || 0)} MHz`
+    : `${n} node dikenal · data CSI terhenti`;
+};
+addEventListener("resize", fit);
+addEventListener("keydown", e => {
+  if (e.key === "v" || e.key === "V") {
+    view = view === "raw" ? "change" : "raw";
+    for (const n of Object.values(nodes)) {
+      n.el.querySelector(".view-label").textContent = `Mode: ${view === "raw" ? "amplitudo mentah" : "perubahan relatif"} · V untuk ganti`;
+      n.el.querySelector(".heat-meaning").textContent = view === "raw"
+        ? "Warna terang berarti amplitudo lebih tinggi pada skala heatmap."
+        : "Warna terang berarti amplitudo lebih tinggi dari rata-rata subcarrier tersebut.";
+      drawHeat(n);
+    }
+  }
+  if (e.key === "f" || e.key === "F") document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+});
+fit();
+</script>
+</body>
+</html>
